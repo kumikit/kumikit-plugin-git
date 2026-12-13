@@ -5,6 +5,9 @@
 //!   an agent (`fake-acp-agent replay`) through `provider-acp` and the real `kumikit mcp`
 //!   tool gateway, checking `tool.started.source`.
 //! - Verifies repository `.git/config` `core.fsmonitor` and `core.hooksPath` are blocked.
+//! - Write methods (`stage`, `unstage`, `discard`, `commit`, `push`, `remote`): commit
+//!   hooks and the `runHooks` setting, a discard confirmation answered by this client, a
+//!   push to a local bare `origin`, the `changed` topic and a worktree thread's checkout.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -175,21 +178,53 @@ impl Core {
         self.rx.recv_timeout(left).expect("bridge closed")
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Value {
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         writeln!(self.stdin, "{req}").unwrap();
         self.stdin.flush().unwrap();
+        id
+    }
+
+    /// Calls `method`; a `confirm.requested` prompt on the way is answered with `confirm`
+    /// (and recorded), or fails the test when `confirm` is `None`.
+    fn call_answering(
+        &mut self,
+        method: &str,
+        params: Value,
+        confirm: Option<bool>,
+    ) -> (Result<Value, Value>, Vec<Value>) {
+        let id = self.send(method, params);
         let deadline = Instant::now() + DEADLINE;
+        let mut prompts = Vec::new();
         loop {
             let m = self.recv(deadline);
             if m["method"] == "events.event" {
                 self.events.push(m["params"].clone());
+            } else if m["method"] == "confirm.requested" {
+                let answer = confirm.unwrap_or_else(|| panic!("{method}: unexpected {m}"));
+                let cid = m["params"]["id"].clone();
+                prompts.push(m["params"].clone());
+                self.send("confirm.respond", json!({ "id": cid, "confirmed": answer }));
             } else if m["id"] == json!(id) {
-                assert!(m.get("error").is_none(), "{method}: {}", m["error"]);
-                return m["result"].clone();
+                let r = match m.get("error") {
+                    Some(e) => Err(e.clone()),
+                    None => Ok(m["result"].clone()),
+                };
+                return (r, prompts);
             }
+        }
+    }
+
+    fn try_call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        self.call_answering(method, params, None).0
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        match self.try_call(method, params) {
+            Ok(v) => v,
+            Err(e) => panic!("{method}: {e}"),
         }
     }
 
@@ -227,6 +262,62 @@ impl Drop for Core {
         let _ = self.core.kill();
         let _ = self.core.wait();
     }
+}
+
+/// Installs the bundled `provider-acp` from the Kumikit checkout or test-kit.
+fn install_acp(core: &mut Core, bins: &Bins) {
+    // Install provider-acp.
+    let acp_stage = core.tmp.path().join("stage-acp");
+    std::fs::create_dir_all(&acp_stage).unwrap();
+    std::fs::copy(
+        bins.acp_dir.join("plugin.toml"),
+        acp_stage.join("plugin.toml"),
+    )
+    .unwrap();
+    std::fs::copy(
+        bins.acp_dir.join("acp.schema.json"),
+        acp_stage.join("acp.schema.json"),
+    )
+    .unwrap();
+    std::fs::copy(&bins.acp_wasm, acp_stage.join("plugin.wasm")).unwrap();
+    core.install_dir(bins, "provider-acp", &acp_stage);
+}
+
+/// Installs `test.git-agent/agent`: `fake-acp-agent` replaying `transcript`.
+fn install_agent(core: &mut Core, bins: &Bins, transcript_path: &Path) {
+    let agent_stage = core.tmp.path().join("stage-agent");
+    std::fs::create_dir_all(&agent_stage).unwrap();
+    let tpath = std::fs::canonicalize(transcript_path)
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "\\\\");
+    std::fs::write(
+        agent_stage.join("plugin.toml"),
+        format!(
+            "id = \"test.git-agent\"\nname = \"Git agent\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.2\"\n\
+             [permissions]\nspawn = [\"fake-acp-agent\"]\ntools = true\n\
+             [contributes]\nproviders = [{{ id = \"agent\", name = \"Agent\", acp = {{ command = \"fake-acp-agent\", args = [\"replay\", \"{tpath}\"] }} }}]\n"
+        ),
+    )
+    .unwrap();
+    core.install_dir(bins, "git-agent", &agent_stage);
+}
+
+/// Stages and installs `kumikit.git` as `scripts/pack.sh` packs it.
+fn install_git(core: &mut Core, bins: &Bins) {
+    let git_src = repo_root().join("git");
+    let git_stage = core.tmp.path().join("stage-git");
+    std::fs::create_dir_all(git_stage.join("tools")).unwrap();
+    for f in ["plugin.toml", "README.md", "settings.schema.json"] {
+        std::fs::copy(git_src.join(f), git_stage.join(f)).unwrap();
+    }
+    std::fs::copy(&bins.git_wasm, git_stage.join("plugin.wasm")).unwrap();
+    for entry in std::fs::read_dir(git_src.join("tools")).unwrap() {
+        let p = entry.unwrap().path();
+        std::fs::copy(&p, git_stage.join("tools").join(p.file_name().unwrap())).unwrap();
+    }
+    let git_plugin = core.install_dir(bins, "kumikit-git", &git_stage);
+    assert_eq!(git_plugin["id"], "kumikit.git");
 }
 
 fn git_cmd(dir: &Path, args: &[&str]) {
@@ -278,35 +369,8 @@ fn git_methods_and_mcp_tools_run_against_a_real_repo() {
     let sentinel = core.tmp.path().join("fsmonitor-ran");
     init_sample_repo(&core.workspace, &sentinel);
 
-    // Install provider-acp.
-    let acp_stage = core.tmp.path().join("stage-acp");
-    std::fs::create_dir_all(&acp_stage).unwrap();
-    std::fs::copy(
-        bins.acp_dir.join("plugin.toml"),
-        acp_stage.join("plugin.toml"),
-    )
-    .unwrap();
-    std::fs::copy(
-        bins.acp_dir.join("acp.schema.json"),
-        acp_stage.join("acp.schema.json"),
-    )
-    .unwrap();
-    std::fs::copy(&bins.acp_wasm, acp_stage.join("plugin.wasm")).unwrap();
-    core.install_dir(&bins, "provider-acp", &acp_stage);
-
-    // Stage and install kumikit.git.
-    let git_src = repo_root().join("git");
-    let git_stage = core.tmp.path().join("stage-git");
-    std::fs::create_dir_all(git_stage.join("tools")).unwrap();
-    std::fs::copy(git_src.join("plugin.toml"), git_stage.join("plugin.toml")).unwrap();
-    std::fs::copy(git_src.join("README.md"), git_stage.join("README.md")).unwrap();
-    std::fs::copy(&bins.git_wasm, git_stage.join("plugin.wasm")).unwrap();
-    for entry in std::fs::read_dir(git_src.join("tools")).unwrap() {
-        let p = entry.unwrap().path();
-        std::fs::copy(&p, git_stage.join("tools").join(p.file_name().unwrap())).unwrap();
-    }
-    let git_plugin = core.install_dir(&bins, "kumikit-git", &git_stage);
-    assert_eq!(git_plugin["id"], "kumikit.git");
+    install_acp(&mut core, &bins);
+    install_git(&mut core, &bins);
 
     let ws = core.call(
         "workspace.open",
@@ -382,22 +446,7 @@ fn git_methods_and_mcp_tools_run_against_a_real_repo() {
     .join("\n");
     std::fs::write(&transcript_path, format!("{transcript}\n")).unwrap();
 
-    let agent_stage = core.tmp.path().join("stage-agent");
-    std::fs::create_dir_all(&agent_stage).unwrap();
-    let tpath = std::fs::canonicalize(&transcript_path)
-        .unwrap()
-        .to_string_lossy()
-        .replace('\\', "\\\\");
-    std::fs::write(
-        agent_stage.join("plugin.toml"),
-        format!(
-            "id = \"test.git-agent\"\nname = \"Git agent\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.2\"\n\
-             [permissions]\nspawn = [\"fake-acp-agent\"]\ntools = true\n\
-             [contributes]\nproviders = [{{ id = \"agent\", name = \"Agent\", acp = {{ command = \"fake-acp-agent\", args = [\"replay\", \"{tpath}\"] }} }}]\n"
-        ),
-    )
-    .unwrap();
-    core.install_dir(&bins, "git-agent", &agent_stage);
+    install_agent(&mut core, &bins, &transcript_path);
 
     let thread = core.call(
         "thread.create",
@@ -446,4 +495,295 @@ fn git_methods_and_mcp_tools_run_against_a_real_repo() {
 
     // 3. The planted fsmonitor command must never have run.
     assert!(!sentinel.exists(), "core.fsmonitor ran despite -c override");
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_owned()
+}
+
+fn write_hook(repo: &Path, name: &str, body: &str) {
+    let hook = repo.join(".git/hooks").join(name);
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// The status entry for `path`, if it has changes.
+fn file_status(st: &Value, path: &str) -> Option<(String, String)> {
+    st["files"].as_array().unwrap().iter().find_map(|f| {
+        (f["path"] == path).then(|| {
+            (
+                f["index"].as_str().unwrap().to_owned(),
+                f["worktree"].as_str().unwrap().to_owned(),
+            )
+        })
+    })
+}
+
+fn error_text(e: &Value) -> String {
+    e.to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn write_methods_stage_commit_discard_and_push() {
+    let bins = Bins::locate();
+    let mut core = Core::start(&bins);
+    let repo = core.workspace.clone();
+    git_cmd(&repo, &["init", "-b", "main"]);
+    git_cmd(&repo, &["config", "user.name", "Test User"]);
+    git_cmd(&repo, &["config", "user.email", "test@example.com"]);
+    install_git(&mut core, &bins);
+    // A provider, so the worktree thread in step 9 can be created (it never runs a turn).
+    install_acp(&mut core, &bins);
+    let transcript = core.tmp.path().join("idle.jsonl");
+    let handshake = [
+        json!({"from":"client","message":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}}),
+        json!({"from":"agent","message":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}}),
+        json!({"from":"client","message":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}}),
+        json!({"from":"agent","message":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}}),
+    ];
+    let lines: Vec<String> = handshake.iter().map(Value::to_string).collect();
+    std::fs::write(&transcript, format!("{}\n", lines.join("\n"))).unwrap();
+    install_agent(&mut core, &bins, &transcript);
+    let ws =
+        core.call("workspace.open", json!({ "path": repo.to_string_lossy() }))["workspace"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let changed = format!("plugin:kumikit.git/changed/{ws}");
+    core.call("events.subscribe", json!({ "topic": changed, "after": 0 }));
+    let w = |extra: Value| {
+        let mut p = json!({ "workspace": ws });
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+
+    // 1. Unborn branch: stage, then unstage with `git rm --cached`.
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    core.call("kumikit.git/stage", w(json!({ "paths": ["a.txt"] })));
+    let ev = core.event(&changed, Instant::now() + DEADLINE);
+    assert_eq!(ev["kind"], "plugin.topic", "{ev}");
+    assert_eq!(ev["data"]["kind"], "changed", "{ev}");
+    assert_eq!(ev["data"]["data"]["action"], "stage", "{ev}");
+    let st = core.call("kumikit.git/status", w(json!({})));
+    assert_eq!(file_status(&st, "a.txt"), Some(("A".into(), ".".into())));
+    core.call("kumikit.git/unstage", w(json!({ "paths": ["a.txt"] })));
+    let st = core.call("kumikit.git/status", w(json!({})));
+    assert_eq!(file_status(&st, "a.txt"), Some(("?".into(), "?".into())));
+
+    // 2. Commit with a pre-commit hook that passes (hooks run by default).
+    write_hook(
+        &repo,
+        "pre-commit",
+        "if [ -f .git/block ]; then echo 'blocked by the pre-commit hook' >&2; exit 1; fi\ntouch .git/hook-ran",
+    );
+    core.call("kumikit.git/stage", w(json!({ "paths": ["a.txt"] })));
+    let c = core.call(
+        "kumikit.git/commit",
+        w(json!({ "message": "Initial commit\n\nWith a body." })),
+    );
+    assert!(
+        repo.join(".git/hook-ran").exists(),
+        "pre-commit did not run"
+    );
+    assert_eq!(c["commit"], git_out(&repo, &["rev-parse", "HEAD"]), "{c}");
+    assert!(
+        c["summary"].as_str().unwrap().contains("Initial commit"),
+        "{c}"
+    );
+    assert_eq!(
+        git_out(&repo, &["log", "-1", "--format=%B"]),
+        "Initial commit\n\nWith a body."
+    );
+
+    // 3. Unstage with `git restore --staged` once there is a HEAD.
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "bee\n").unwrap();
+    core.call(
+        "kumikit.git/stage",
+        w(json!({ "paths": ["a.txt", "b.txt"] })),
+    );
+    core.call("kumikit.git/unstage", w(json!({ "paths": ["b.txt"] })));
+    let st = core.call("kumikit.git/status", w(json!({})));
+    assert_eq!(file_status(&st, "a.txt"), Some(("M".into(), ".".into())));
+    assert_eq!(file_status(&st, "b.txt"), Some(("?".into(), "?".into())));
+
+    // 4. A failing hook fails the commit with its output and leaves the index alone.
+    std::fs::write(repo.join(".git/block"), "").unwrap();
+    let e = core
+        .try_call("kumikit.git/commit", w(json!({ "message": "Blocked" })))
+        .unwrap_err();
+    assert!(
+        error_text(&e).contains("blocked by the pre-commit hook"),
+        "{e}"
+    );
+    let st = core.call("kumikit.git/status", w(json!({})));
+    assert_eq!(file_status(&st, "a.txt"), Some(("M".into(), ".".into())));
+
+    // 5. `runHooks: false` skips hooks.
+    core.call(
+        "settings.set",
+        json!({ "plugin": "kumikit.git", "values": { "runHooks": false } }),
+    );
+    core.call("kumikit.git/commit", w(json!({ "message": "Second" })));
+    assert_eq!(git_out(&repo, &["log", "-1", "--format=%s"]), "Second");
+    core.call(
+        "settings.set",
+        json!({ "plugin": "kumikit.git", "values": { "runHooks": true } }),
+    );
+    std::fs::remove_file(repo.join(".git/block")).unwrap();
+
+    // 6. Empty subject refused; amend rewrites the last commit.
+    let e = core
+        .try_call("kumikit.git/commit", w(json!({ "message": "  \nbody" })))
+        .unwrap_err();
+    assert!(error_text(&e).contains("subject"), "{e}");
+    core.call(
+        "kumikit.git/commit",
+        w(json!({ "message": "Second, amended", "amend": true })),
+    );
+    assert_eq!(git_out(&repo, &["rev-list", "--count", "HEAD"]), "2");
+    assert_eq!(
+        git_out(&repo, &["log", "-1", "--format=%s"]),
+        "Second, amended"
+    );
+
+    // 7. Discard always asks; declining keeps the files, confirming restores and cleans.
+    std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+    let (r, prompts) = core.call_answering(
+        "kumikit.git/discard",
+        w(json!({ "paths": ["a.txt", "b.txt"] })),
+        Some(false),
+    );
+    let r = r.unwrap();
+    assert_eq!(r["confirmed"], false, "{r}");
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["plugin"], "kumikit.git");
+    assert_eq!(prompts[0]["summary"], "Discard changes in 2 files?");
+    let detail = prompts[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("a.txt") && detail.contains("b.txt"),
+        "{detail}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "changed\n"
+    );
+    assert!(repo.join("b.txt").exists());
+
+    let (r, prompts) = core.call_answering(
+        "kumikit.git/discard",
+        w(json!({ "paths": ["a.txt", "b.txt"] })),
+        Some(true),
+    );
+    let r = r.unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(r["confirmed"], true, "{r}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+    assert!(!repo.join("b.txt").exists());
+    // Refused before asking: a path outside the checkout, and one with no changes.
+    for bad in ["../outside.txt", "a.txt"] {
+        let (r, prompts) =
+            core.call_answering("kumikit.git/discard", w(json!({ "paths": [bad] })), None);
+        assert!(r.is_err() && prompts.is_empty(), "{bad}: {r:?}");
+    }
+    let e = core
+        .try_call("kumikit.git/stage", w(json!({ "paths": ["/etc/hosts"] })))
+        .unwrap_err();
+    assert!(error_text(&e).contains("relative"), "{e}");
+
+    // 8. Push to a local bare `origin`: sets the upstream, then plain pushes. A failing
+    // pre-push hook does not run (writes other than commit keep hooks off).
+    let origin = core.tmp.path().join("origin.git");
+    git_cmd(
+        core.tmp.path(),
+        &["init", "--bare", "-b", "main", "origin.git"],
+    );
+    git_cmd(
+        &repo,
+        &["remote", "add", "origin", &origin.to_string_lossy()],
+    );
+    write_hook(&repo, "pre-push", "echo 'pre-push ran' >&2\nexit 1");
+    let r = core.call("kumikit.git/remote", w(json!({})));
+    assert_eq!(r, json!({ "upstream": null, "ahead": 0, "behind": 0 }));
+    let p = core.call("kumikit.git/push", w(json!({})));
+    assert_eq!(p["pushed"], true, "{p}");
+    assert_eq!(p["upstream"], "origin/main", "{p}");
+    assert_eq!(
+        git_out(&origin, &["rev-parse", "main"]),
+        git_out(&repo, &["rev-parse", "HEAD"])
+    );
+    let r = core.call("kumikit.git/remote", w(json!({})));
+    assert_eq!(
+        r,
+        json!({ "upstream": "origin/main", "ahead": 0, "behind": 0 })
+    );
+
+    std::fs::write(repo.join("c.txt"), "sea\n").unwrap();
+    core.call("kumikit.git/stage", w(json!({ "paths": ["c.txt"] })));
+    core.call("kumikit.git/commit", w(json!({ "message": "Third" })));
+    let r = core.call("kumikit.git/remote", w(json!({})));
+    assert_eq!(r["ahead"], 1, "{r}");
+    core.call("kumikit.git/push", w(json!({})));
+    let r = core.call("kumikit.git/remote", w(json!({})));
+    assert_eq!(r["ahead"], 0, "{r}");
+    assert_eq!(
+        git_out(&origin, &["log", "-1", "--format=%s", "main"]),
+        "Third"
+    );
+
+    // Every write published on the `changed` topic.
+    let mut actions = Vec::new();
+    while let Some(i) = core.events.iter().position(|e| e["topic"] == changed) {
+        actions.push(core.events.remove(i)["data"]["data"]["action"].clone());
+    }
+    for a in ["unstage", "commit", "discard", "push"] {
+        assert!(actions.contains(&json!(a)), "{a} not in {actions:?}");
+    }
+
+    // 9. With `thread`, a worktree thread's methods act in its worktree, not the main
+    // checkout (checkout context, kumikit/kumikit#106).
+    let wt = core.call(
+        "workspace.git.worktreeCreate",
+        json!({ "workspace": ws, "branch": "feat-wt" }),
+    );
+    let wt_path = PathBuf::from(wt["path"].as_str().unwrap());
+    let thread = core.call(
+        "thread.create",
+        json!({ "workspace": ws, "provider": "test.git-agent/agent", "worktreePath": wt["path"] }),
+    )["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(wt_path.join("wt.txt"), "worktree\n").unwrap();
+    core.call(
+        "kumikit.git/stage",
+        w(json!({ "thread": thread, "paths": ["wt.txt"] })),
+    );
+    let st = core.call("kumikit.git/status", w(json!({ "thread": thread })));
+    assert_eq!(st["branch"], "feat-wt", "{st}");
+    assert_eq!(file_status(&st, "wt.txt"), Some(("A".into(), ".".into())));
+    let main_st = core.call("kumikit.git/status", w(json!({})));
+    assert_eq!(main_st["branch"], "main");
+    assert_eq!(file_status(&main_st, "wt.txt"), None);
 }

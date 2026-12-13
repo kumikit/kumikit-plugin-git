@@ -200,6 +200,224 @@ pub fn branches_args() -> Vec<String> {
     args
 }
 
+/// Base flags for a write. `fsmonitor` stays off; hooks stay off unless `hooks` is true
+/// (only `commit` runs them, and only when the `runHooks` setting allows it). Pathspecs
+/// are literal so a path like `*` or `:(top)` names one file, never a pattern.
+pub fn write_base_args(hooks: bool) -> Vec<String> {
+    let mut args = vec!["-c".into(), "core.fsmonitor=false".into()];
+    if !hooks {
+        args.extend(["-c".into(), "core.hooksPath=".into()]);
+    }
+    args.extend(["--no-pager".into(), "--literal-pathspecs".into()]);
+    args
+}
+
+/// Validates a repository-relative path for a write: not empty, no NUL, not absolute and
+/// no `..` component, so a write never reaches outside the checkout.
+pub fn validate_write_path(path: &str) -> Result<&str, String> {
+    let path = validate_path(path)?;
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if path.starts_with('/') || path.starts_with('\\') || drive {
+        return Err(format!("path must be relative to the checkout: {path}"));
+    }
+    if path.split(['/', '\\']).any(|c| c == "..") {
+        return Err(format!("path must not contain `..`: {path}"));
+    }
+    Ok(path)
+}
+
+/// Validates a non-empty list of write paths.
+pub fn validate_write_paths(paths: &[String]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Err("paths must not be empty".into());
+    }
+    paths
+        .iter()
+        .map(|p| validate_write_path(p).map(str::to_owned))
+        .collect()
+}
+
+fn with_paths(mut args: Vec<String>, paths: &[String]) -> Result<Vec<String>, String> {
+    let paths = validate_write_paths(paths)?;
+    args.push("--".into());
+    args.extend(paths);
+    Ok(args)
+}
+
+/// `git add -- <paths>` (also stages deletions of the named paths).
+pub fn stage_args(paths: &[String]) -> Result<Vec<String>, String> {
+    let mut args = write_base_args(false);
+    args.push("add".into());
+    with_paths(args, paths)
+}
+
+/// `git restore --staged -- <paths>`, or `git rm --cached` on an unborn branch (no `HEAD`
+/// to restore from).
+pub fn unstage_args(paths: &[String], unborn: bool) -> Result<Vec<String>, String> {
+    let mut args = write_base_args(false);
+    if unborn {
+        args.extend(["rm".into(), "--cached".into(), "-r".into(), "-q".into()]);
+    } else {
+        args.extend(["restore".into(), "--staged".into()]);
+    }
+    with_paths(args, paths)
+}
+
+/// `git restore --worktree -- <tracked>`: drops unstaged changes to tracked files.
+pub fn restore_worktree_args(paths: &[String]) -> Result<Vec<String>, String> {
+    let mut args = write_base_args(false);
+    args.extend(["restore".into(), "--worktree".into()]);
+    with_paths(args, paths)
+}
+
+/// `git clean -f -d -- <untracked>`: deletes untracked files (and untracked folders git
+/// reports as `dir/`). Never `-x`: ignored files are not shown, so never removed.
+pub fn clean_args(paths: &[String]) -> Result<Vec<String>, String> {
+    let mut args = write_base_args(false);
+    args.extend(["clean".into(), "-f".into(), "-d".into()]);
+    with_paths(args, paths)
+}
+
+/// Checks a commit message: its first line (the subject) must not be blank.
+pub fn validate_commit_message(message: &str) -> Result<(), String> {
+    if message.contains('\0') {
+        return Err("message must not contain NUL bytes".into());
+    }
+    if message.lines().next().is_none_or(|s| s.trim().is_empty()) {
+        return Err("the commit subject (first line) must not be empty".into());
+    }
+    Ok(())
+}
+
+/// `git commit -F -` (the message comes on stdin). Hooks run when `hooks` is true.
+pub fn commit_args(amend: bool, hooks: bool) -> Vec<String> {
+    let mut args = write_base_args(hooks);
+    args.extend(["commit".into(), "-F".into(), "-".into()]);
+    if amend {
+        args.push("--amend".into());
+    }
+    args
+}
+
+/// `git push` to the upstream, or `git push --set-upstream origin <branch>` when the
+/// branch has none. Never `--force`; hooks stay off.
+pub fn push_args(has_upstream: bool, branch: Option<&str>) -> Result<Vec<String>, String> {
+    let mut args = write_base_args(false);
+    args.push("push".into());
+    if !has_upstream {
+        let branch = match branch {
+            None | Some("(detached)") => {
+                return Err("cannot push a detached HEAD: check out a branch first".into());
+            }
+            Some(b) if b.is_empty() || b.starts_with('-') || b.contains('\0') => {
+                return Err(format!("not a branch name: {b}"));
+            }
+            Some(b) => b,
+        };
+        args.extend([
+            "--set-upstream".into(),
+            "origin".into(),
+            format!("HEAD:refs/heads/{branch}"),
+        ]);
+    }
+    Ok(args)
+}
+
+/// `git rev-parse --abbrev-ref --symbolic-full-name @{u}`: the upstream's name.
+pub fn upstream_args() -> Vec<String> {
+    let mut args = base_args();
+    args.extend([
+        "rev-parse".into(),
+        "--abbrev-ref".into(),
+        "--symbolic-full-name".into(),
+        "@{u}".into(),
+    ]);
+    args
+}
+
+/// `git rev-list --count --left-right @{u}...HEAD`: behind (left) and ahead (right).
+pub fn ahead_behind_args() -> Vec<String> {
+    let mut args = base_args();
+    args.extend([
+        "rev-list".into(),
+        "--count".into(),
+        "--left-right".into(),
+        "@{u}...HEAD".into(),
+    ]);
+    args
+}
+
+/// `git rev-parse --verify -q HEAD`: fails on an unborn branch.
+pub fn head_args() -> Vec<String> {
+    let mut args = base_args();
+    args.extend([
+        "rev-parse".into(),
+        "--verify".into(),
+        "-q".into(),
+        "HEAD".into(),
+    ]);
+    args
+}
+
+/// Parses `rev-list --count --left-right` output (`<behind>\t<ahead>`) as
+/// `(ahead, behind)`.
+pub fn parse_ahead_behind(text: &str) -> Option<(u32, u32)> {
+    let mut it = text.split_whitespace();
+    let behind = it.next()?.parse().ok()?;
+    let ahead = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((ahead, behind))
+}
+
+/// Splits the paths to discard into tracked (restored) and untracked (cleaned), using
+/// the current status. A path with no change is refused so nothing unexpected is deleted.
+pub fn split_discard(
+    paths: &[String],
+    status: &GitStatus,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let paths = validate_write_paths(paths)?;
+    let mut tracked = Vec::new();
+    let mut untracked = Vec::new();
+    for p in paths {
+        match status.files.iter().find(|f| f.path == p) {
+            Some(f) if f.status == "untracked" => untracked.push(p),
+            Some(f) if f.worktree != "." => tracked.push(p),
+            _ => return Err(format!("no unstaged changes to discard in {p}")),
+        }
+    }
+    Ok((tracked, untracked))
+}
+
+/// Git's stderr then stdout, trimmed, without empty parts.
+pub fn combine_output(stdout: &str, stderr: &str) -> String {
+    [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text of a failed write for the user: git's own output, made readable when the
+/// cause is missing credentials (prompts are disabled, so git cannot ask for them).
+pub fn write_error(stdout: &str, stderr: &str) -> String {
+    let mut msg = combine_output(stdout, stderr);
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("terminal prompts disabled")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("authentication failed")
+        || lower.contains("permission denied (publickey")
+    {
+        msg = format!(
+            "Git could not authenticate with the remote. Set up a credential helper or an SSH key that works without a prompt, then try again.\n\n{msg}"
+        );
+    }
+    msg
+}
+
 fn status_label(index: char, worktree: char) -> &'static str {
     match (index, worktree) {
         ('?', '?') => "untracked",
@@ -475,5 +693,178 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x1fbbbbbbb\x1fGrace\x1f2026-11-20T11:00
         assert!(args.contains(&"--no-ext-diff".to_owned()));
         assert!(args.contains(&"--no-textconv".to_owned()));
         assert!(args.windows(2).any(|w| w == ["--", "-weird"]));
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// The part of `args` after the global flags, from the subcommand on.
+    fn tail(args: &[String], sub: &str) -> Vec<String> {
+        let i = args.iter().position(|a| a == sub).unwrap();
+        args[i..].to_vec()
+    }
+
+    #[test]
+    fn writes_keep_hooks_off_and_paths_literal_after_the_double_dash() {
+        let paths = strs(&["-rf", "a b.txt", "*"]);
+        for args in [
+            stage_args(&paths).unwrap(),
+            unstage_args(&paths, false).unwrap(),
+            unstage_args(&paths, true).unwrap(),
+            restore_worktree_args(&paths).unwrap(),
+            clean_args(&paths).unwrap(),
+            push_args(true, Some("main")).unwrap(),
+        ] {
+            assert!(args.windows(2).any(|w| w == ["-c", "core.fsmonitor=false"]));
+            assert!(args.windows(2).any(|w| w == ["-c", "core.hooksPath="]));
+            assert!(args.contains(&"--literal-pathspecs".to_owned()));
+        }
+        assert_eq!(
+            tail(&stage_args(&paths).unwrap(), "add"),
+            strs(&["add", "--", "-rf", "a b.txt", "*"])
+        );
+        assert_eq!(
+            tail(&unstage_args(&paths[1..2], false).unwrap(), "restore"),
+            strs(&["restore", "--staged", "--", "a b.txt"])
+        );
+        assert_eq!(
+            tail(&unstage_args(&paths[1..2], true).unwrap(), "rm"),
+            strs(&["rm", "--cached", "-r", "-q", "--", "a b.txt"])
+        );
+        assert_eq!(
+            tail(&restore_worktree_args(&paths[1..2]).unwrap(), "restore"),
+            strs(&["restore", "--worktree", "--", "a b.txt"])
+        );
+        assert_eq!(
+            tail(&clean_args(&paths[1..2]).unwrap(), "clean"),
+            strs(&["clean", "-f", "-d", "--", "a b.txt"])
+        );
+    }
+
+    #[test]
+    fn write_paths_refuse_escapes_and_empty_lists() {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "\\x",
+            "C:\\x",
+            "../x",
+            "a/../../x",
+            "a\\..\\x",
+            "a\0b",
+        ] {
+            assert!(validate_write_path(bad).is_err(), "{bad:?}");
+            assert!(stage_args(&strs(&[bad])).is_err(), "{bad:?}");
+        }
+        for ok in ["a.txt", "dir/", "..a/b", "a/b..c", ".hidden"] {
+            assert!(validate_write_path(ok).is_ok(), "{ok:?}");
+        }
+        assert!(stage_args(&[]).is_err());
+        assert!(clean_args(&[]).is_err());
+    }
+
+    #[test]
+    fn commit_reads_the_message_from_stdin_and_runs_hooks_only_when_asked() {
+        let with_hooks = commit_args(false, true);
+        assert!(!with_hooks.iter().any(|a| a == "core.hooksPath="));
+        assert!(
+            with_hooks
+                .windows(2)
+                .any(|w| w == ["-c", "core.fsmonitor=false"])
+        );
+        assert_eq!(tail(&with_hooks, "commit"), strs(&["commit", "-F", "-"]));
+
+        let amend_no_hooks = commit_args(true, false);
+        assert!(
+            amend_no_hooks
+                .windows(2)
+                .any(|w| w == ["-c", "core.hooksPath="])
+        );
+        assert_eq!(
+            tail(&amend_no_hooks, "commit"),
+            strs(&["commit", "-F", "-", "--amend"])
+        );
+
+        assert!(validate_commit_message("Fix it\n\nBody").is_ok());
+        assert!(validate_commit_message("").is_err());
+        assert!(validate_commit_message("   \nBody").is_err());
+        assert!(validate_commit_message("\nBody").is_err());
+        assert!(validate_commit_message("a\0").is_err());
+    }
+
+    #[test]
+    fn push_sets_the_upstream_only_without_one_and_never_forces() {
+        assert_eq!(
+            tail(&push_args(true, Some("main")).unwrap(), "push"),
+            strs(&["push"])
+        );
+        assert_eq!(
+            tail(&push_args(false, Some("feat/x")).unwrap(), "push"),
+            strs(&["push", "--set-upstream", "origin", "HEAD:refs/heads/feat/x"])
+        );
+        assert!(push_args(false, None).is_err());
+        assert!(push_args(false, Some("(detached)")).is_err());
+        assert!(push_args(false, Some("--force")).is_err());
+        for args in [
+            push_args(true, None).unwrap(),
+            push_args(false, Some("main")).unwrap(),
+        ] {
+            assert!(!args.iter().any(|a| a.contains("force") || a == "-f"));
+        }
+    }
+
+    #[test]
+    fn parses_rev_list_counts_as_ahead_and_behind() {
+        // Left (`@{u}` only) is behind, right (`HEAD` only) is ahead.
+        assert_eq!(parse_ahead_behind("3\t5\n"), Some((5, 3)));
+        assert_eq!(parse_ahead_behind("0\t0"), Some((0, 0)));
+        assert_eq!(parse_ahead_behind(""), None);
+        assert_eq!(parse_ahead_behind("1"), None);
+        assert_eq!(parse_ahead_behind("x\t1"), None);
+        assert_eq!(parse_ahead_behind("1\t2\t3"), None);
+        assert_eq!(
+            tail(&ahead_behind_args(), "rev-list"),
+            strs(&["rev-list", "--count", "--left-right", "@{u}...HEAD"])
+        );
+    }
+
+    #[test]
+    fn discard_splits_tracked_and_untracked_and_refuses_unchanged_paths() {
+        let st = parse_status_v2_z(
+            b"1 .M N... 100644 100644 100644 a b mod.txt\0\
+1 M. N... 100644 100644 100644 a b staged-only.txt\0\
+? new.txt\0",
+        );
+        let (tracked, untracked) = split_discard(&strs(&["mod.txt", "new.txt"]), &st).unwrap();
+        assert_eq!(tracked, strs(&["mod.txt"]));
+        assert_eq!(untracked, strs(&["new.txt"]));
+        assert!(split_discard(&strs(&["staged-only.txt"]), &st).is_err());
+        assert!(split_discard(&strs(&["clean.txt"]), &st).is_err());
+        assert!(split_discard(&strs(&["../mod.txt"]), &st).is_err());
+        assert!(split_discard(&[], &st).is_err());
+    }
+
+    #[test]
+    fn maps_write_errors_and_explains_missing_credentials() {
+        assert_eq!(
+            write_error("", "error: pre-commit hook failed\n"),
+            "error: pre-commit hook failed"
+        );
+        assert_eq!(
+            write_error("nothing to commit, working tree clean\n", ""),
+            "nothing to commit, working tree clean"
+        );
+        assert_eq!(write_error("out", "err"), "err\nout");
+        let auth = write_error(
+            "",
+            "fatal: could not read Username for 'https://example.com': terminal prompts disabled",
+        );
+        assert!(auth.starts_with("Git could not authenticate"), "{auth}");
+        assert!(auth.contains("terminal prompts disabled"));
+        assert!(
+            write_error("", "git@example.com: Permission denied (publickey).")
+                .starts_with("Git could not authenticate")
+        );
     }
 }

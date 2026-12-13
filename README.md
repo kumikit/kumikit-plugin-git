@@ -3,8 +3,9 @@
 First-party Git plugins for [Kumikit](https://github.com/kumikit/kumikit):
 
 - **`kumikit.git`** (`git/`): WASM core plugin (`kumikit:tool/plugin@0.1.0`) offering read-only
-  MCP tools (`status`, `diff`, `log`, `show`, `branches`) and workspace RPC methods
-  (`status`, `diff`, `log`).
+  MCP tools (`status`, `diff`, `log`, `show`, `branches`) and workspace RPC methods: reads
+  (`status`, `diff`, `log`, `remote`) and writes (`stage`, `unstage`, `discard`, `commit`,
+  `push`). See [git/README.md](git/README.md).
 - **`kumikit.ui-git`** (`ui-git/`): Level 2 sandboxed panel (`inspector.tab` "Changes")
   showing changed files, unified diffs and recent commits from `kumikit.git`.
 

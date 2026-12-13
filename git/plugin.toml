@@ -1,8 +1,9 @@
-# Read-only Git tools (via Kumikit's MCP tool gateway) and workspace methods for `kumikit.ui-git`.
+# Read-only Git tools (via Kumikit's MCP tool gateway), and workspace methods (reads and
+# stage, unstage, discard, commit, push) for `kumikit.ui-git`.
 id = "kumikit.git"
 name = "Git"
-version = "0.1.1"
-description = "Read-only Git status, diff, log, show and branches tools for agents and the Changes panel."
+version = "0.2.0"
+description = "Read-only Git status, diff, log, show and branches tools for agents; stage, commit and push for the Changes panel."
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-git"
 kind = ["tool", "integration"]
@@ -16,11 +17,20 @@ worlds = ["kumikit:tool/plugin@0.1.0"]
 spawn = ["git"]
 
 [contributes]
+settings = "settings.schema.json"
 methods = [
   { name = "status", scope = "workspace" },
   { name = "diff", scope = "workspace" },
   { name = "log", scope = "workspace" },
+  { name = "remote", scope = "workspace" },
+  { name = "stage", scope = "workspace" },
+  { name = "unstage", scope = "workspace" },
+  { name = "discard", scope = "workspace" },
+  { name = "commit", scope = "workspace" },
+  { name = "push", scope = "workspace" },
 ]
+# Published after every write: plugin:kumikit.git/changed/<workspace>.
+topics = [{ name = "changed", scope = "workspace" }]
 
 [[contributes.tools]]
 name = "status"
