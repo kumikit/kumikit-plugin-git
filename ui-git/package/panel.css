@@ -43,8 +43,156 @@ body {
   cursor: pointer;
 }
 
-.btn:hover {
+.btn:hover:not(:disabled) {
   background: var(--kk-surface-hover);
+}
+
+.btn:disabled {
+  color: var(--kk-text-muted);
+  cursor: default;
+}
+
+.btn-primary:not(:disabled) {
+  color: var(--kk-text-on-accent);
+  background: var(--kk-accent);
+  border-color: var(--kk-accent);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--kk-accent-hover);
+}
+
+.btn-danger:not(:disabled) {
+  color: var(--kk-state-danger);
+}
+
+.bar-actions,
+.group-actions,
+.file-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.message {
+  margin: 0;
+  font-size: var(--kk-font-size-small);
+  color: var(--kk-text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message-error {
+  color: var(--kk-state-danger);
+}
+
+.message[hidden] {
+  display: none;
+}
+
+.bar-message {
+  padding: 6px 10px;
+  background: var(--kk-state-danger-tint);
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.commit-message {
+  width: 100%;
+  resize: vertical;
+  min-height: 52px;
+  font-family: var(--kk-font-mono);
+  font-size: var(--kk-font-size-small);
+  color: var(--kk-text-primary);
+  background: var(--kk-surface-input);
+  border: 1px solid var(--kk-border-subtle);
+  border-radius: var(--kk-radius-small);
+  padding: 6px 8px;
+}
+
+.commit-message:focus-visible,
+.file-check:focus-visible,
+.amend input:focus-visible {
+  outline: 2px solid var(--kk-focus);
+  outline-offset: 1px;
+}
+
+.commit-row-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.amend {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--kk-font-size-small);
+  color: var(--kk-text-secondary);
+}
+
+.counter {
+  margin-left: auto;
+  font-family: var(--kk-font-mono);
+  font-size: var(--kk-font-size-small);
+  color: var(--kk-state-warning);
+}
+
+.counter[hidden] + .btn {
+  margin-left: auto;
+}
+
+.group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 6px;
+}
+
+.group-head .heading {
+  white-space: nowrap;
+}
+
+.group-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.section[hidden] {
+  display: none;
+}
+
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: var(--kk-radius-small);
+}
+
+.file-row .file-actions {
+  visibility: hidden;
+}
+
+.file-row:hover .file-actions,
+.file-row:focus-within .file-actions {
+  visibility: visible;
+}
+
+@media (hover: none) {
+  .file-row .file-actions {
+    visibility: visible;
+  }
+}
+
+.file-check {
+  flex-shrink: 0;
+  margin: 0 2px;
+}
+
+.file-actions .btn {
+  padding: 1px 6px;
 }
 
 .btn:focus-visible {
@@ -84,7 +232,8 @@ body {
 }
 
 .file-btn {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;

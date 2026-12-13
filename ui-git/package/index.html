@@ -8,12 +8,37 @@
 <body>
   <header class="bar">
     <span id="branch" class="branch">Loading…</span>
-    <button id="refresh" type="button" class="btn">Refresh</button>
+    <span class="bar-actions">
+      <button id="push" type="button" class="btn" disabled>Push</button>
+      <button id="refresh" type="button" class="btn">Refresh</button>
+    </span>
   </header>
+  <p id="push-error" class="message message-error bar-message" role="alert" hidden></p>
   <main class="content">
-    <section class="section" aria-label="Changed files">
-      <h2 class="heading">Changed files</h2>
-      <ul id="files" class="list"></ul>
+    <section class="section commit-box" aria-label="Commit">
+      <textarea id="message" class="commit-message" rows="3" spellcheck="true"
+        placeholder="Commit message (first line is the subject)" aria-label="Commit message"></textarea>
+      <div class="commit-row-controls">
+        <label class="amend"><input id="amend" type="checkbox"> Amend</label>
+        <span id="counter" class="counter" aria-live="polite" hidden></span>
+        <button id="commit" type="button" class="btn btn-primary" disabled>Commit</button>
+      </div>
+      <p id="commit-status" class="message" role="status" hidden></p>
+    </section>
+    <p id="action-error" class="message message-error" role="alert" hidden></p>
+    <section id="staged-section" class="section" aria-label="Staged changes" hidden>
+      <div class="group-head">
+        <h2 id="staged-title" class="heading">Staged</h2>
+        <span id="staged-actions" class="group-actions"></span>
+      </div>
+      <ul id="staged" class="list"></ul>
+    </section>
+    <section id="changes-section" class="section" aria-label="Changes">
+      <div class="group-head">
+        <h2 id="changes-title" class="heading">Changes</h2>
+        <span id="changes-actions" class="group-actions"></span>
+      </div>
+      <ul id="changes" class="list"></ul>
     </section>
     <section class="section" aria-label="Diff">
       <h2 id="diff-title" class="heading">Diff</h2>

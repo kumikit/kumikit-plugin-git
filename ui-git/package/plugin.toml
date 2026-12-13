@@ -1,15 +1,17 @@
 # Sandboxed Level 2 panel for Git changes (docs/spec/07-ui-plugins.md, ADR 0019).
 id = "kumikit.ui-git"
 name = "Git Changes"
-version = "0.1.1"
-description = "Inspector panel showing changed files, unified diffs and recent commits from kumikit.git."
+version = "0.2.0"
+description = "Inspector panel to review, stage, commit and push changes with kumikit.git, for the tab thread's checkout."
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-git"
 kind = ["ui"]
-api = "^0.1.2"
+# The tab's thread reaches plugin calls from the v0.2.0-nightly.20261213 bridge on (UI SDK
+# 0.1.14, which that core still reports as 0.1.12); older apps show the main checkout.
+api = "^0.1.12"
 
 [requires]
-core = ["kumikit.git@^0.1"]
+core = ["kumikit.git@^0.2"]
 
 [ui]
 entry = "index.html"
