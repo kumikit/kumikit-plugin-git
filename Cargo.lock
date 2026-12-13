@@ -117,8 +117,8 @@ dependencies = [
 
 [[package]]
 name = "kumikit-plugin"
-version = "0.1.0"
-source = "git+https://github.com/kumikit/kumikit?rev=0fa256e528058d05b42d4b09bf76b028865370ca#0fa256e528058d05b42d4b09bf76b028865370ca"
+version = "0.1.1"
+source = "git+https://github.com/kumikit/kumikit?rev=d336357c48570c564912a41ab55896ad97490eef#d336357c48570c564912a41ab55896ad97490eef"
 dependencies = [
  "wasip2",
  "wit-bindgen 0.61.1",
@@ -126,8 +126,8 @@ dependencies = [
 
 [[package]]
 name = "kumikit-tool"
-version = "0.1.0"
-source = "git+https://github.com/kumikit/kumikit?rev=0fa256e528058d05b42d4b09bf76b028865370ca#0fa256e528058d05b42d4b09bf76b028865370ca"
+version = "0.1.1"
+source = "git+https://github.com/kumikit/kumikit?rev=d336357c48570c564912a41ab55896ad97490eef#d336357c48570c564912a41ab55896ad97490eef"
 dependencies = [
  "kumikit-plugin",
  "wit-bindgen 0.61.1",
