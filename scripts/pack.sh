@@ -48,7 +48,7 @@ if want_id "$id"; then
   fi
   d="$STAGE/git"
   mkdir -p "$d"
-  cp git/plugin.toml git/README.md "$d/"
+  cp git/plugin.toml git/README.md git/settings.schema.json "$d/"
   cp -r git/tools "$d/"
   cp "$wasm" "$d/plugin.wasm"
   "$KUMIKIT_BIN" plugin pack "$d" -o "$OUT/$id-$ver.kkp"

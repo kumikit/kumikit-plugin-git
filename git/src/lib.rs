@@ -1,18 +1,27 @@
-//! `kumikit.git`: read-only Git tools (via Kumikit's MCP tool gateway) and workspace RPC
-//! methods (`status`, `diff`, `log`) for the `kumikit.ui-git` Changes panel.
+//! `kumikit.git`: read-only Git tools (via Kumikit's MCP tool gateway), and workspace
+//! RPC methods for the `kumikit.ui-git` Changes panel: reads (`status`, `diff`, `log`,
+//! `remote`) and writes (`stage`, `unstage`, `discard`, `commit`, `push`).
 //!
 //! Built solely with the public `kumikit-tool` SDK (`kumikit:tool/plugin@0.1.0`). Every
-//! `git` invocation disables `core.fsmonitor`, `core.hooksPath`, external diff drivers,
-//! textconv filters, interactive prompts, and optional locks.
+//! `git` invocation disables `core.fsmonitor`, interactive prompts and optional locks;
+//! reads also disable hooks, external diff drivers and textconv filters. Of the writes,
+//! only `commit` runs hooks (unless the `runHooks` setting is off).
+//!
+//! Methods act for the caller's checkout: the kernel resolves the optional `thread`
+//! param to the thread's worktree (checkout context), so the plugin needs no code for it.
 
 pub mod parse;
 
 use kumikit_tool::{
-    CallContext, Error, ErrorCode, Plugin, SpawnRequest, Tool, ToolCall, ToolResult, process,
+    CallContext, Error, ErrorCode, Plugin, SpawnRequest, Tool, ToolCall, ToolResult, confirm, log,
+    process, settings, topics,
 };
 use serde_json::{Value, json};
 
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// Files listed by name in the discard confirmation; the rest are counted.
+const MAX_LISTED_FILES: usize = 40;
 
 struct Git;
 
@@ -20,7 +29,21 @@ fn err(code: ErrorCode, msg: impl Into<String>) -> Error {
     Error::new(code, msg)
 }
 
-fn run_git(args: Vec<String>) -> Result<Vec<u8>, Error> {
+fn invalid(msg: impl Into<String>) -> Error {
+    err(ErrorCode::InvalidArgument, msg)
+}
+
+/// What a finished `git` run produced.
+struct Output {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+}
+
+/// Runs `git` (in the acting checkout: the spawn's default cwd) with `stdin` written and
+/// closed first, collecting stdout (capped at 1 MiB) and stderr (capped at 64 KiB).
+fn spawn_git(args: Vec<String>, stdin: Option<&[u8]>) -> Result<Output, Error> {
     let child = process::spawn(&SpawnRequest {
         program: "git".into(),
         args,
@@ -28,36 +51,103 @@ fn run_git(args: Vec<String>) -> Result<Vec<u8>, Error> {
         env: parse::base_env(),
         secret_env: Vec::new(),
     })?;
+    if let Some(data) = stdin {
+        child.write_stdin(data)?;
+    }
     child.close_stdin();
-    let mut out = Vec::new();
+    let mut stdout = Vec::new();
     let mut truncated = false;
     while let Some(chunk) = child.read_stdout(64 * 1024)? {
-        if out.len() + chunk.len() > MAX_OUTPUT_BYTES {
-            let left = MAX_OUTPUT_BYTES.saturating_sub(out.len());
-            out.extend_from_slice(&chunk[..left]);
+        if stdout.len() + chunk.len() > MAX_OUTPUT_BYTES {
+            let left = MAX_OUTPUT_BYTES.saturating_sub(stdout.len());
+            stdout.extend_from_slice(&chunk[..left]);
             truncated = true;
         } else {
-            out.extend_from_slice(&chunk);
+            stdout.extend_from_slice(&chunk);
         }
     }
     let status = child.wait()?;
-    if status.code != Some(0) {
-        let stderr = child
-            .read_stderr(16 * 1024)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let msg = String::from_utf8_lossy(&stderr).trim().to_owned();
-        let fallback = format!("git exited with status {:?}", status.code);
+    let mut stderr = Vec::new();
+    while stderr.len() < MAX_STDERR_BYTES {
+        match child.read_stderr(16 * 1024) {
+            Ok(Some(chunk)) => stderr.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    stderr.truncate(MAX_STDERR_BYTES);
+    Ok(Output {
+        code: status.code,
+        stdout,
+        stderr,
+        truncated,
+    })
+}
+
+fn run_git(args: Vec<String>) -> Result<Vec<u8>, Error> {
+    let o = spawn_git(args, None)?;
+    if o.code != Some(0) {
+        let msg = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+        let fallback = format!("git exited with status {:?}", o.code);
         return Err(err(
             ErrorCode::Io,
             if msg.is_empty() { fallback } else { msg },
         ));
     }
-    if truncated {
+    let mut out = o.stdout;
+    if o.truncated {
         out.extend_from_slice(b"\n[output truncated at 1 MiB]\n");
     }
     Ok(out)
+}
+
+/// Runs a write; on failure the error carries git's output (hook output included).
+fn run_write(args: Vec<String>, stdin: Option<&[u8]>) -> Result<Output, Error> {
+    let o = spawn_git(args, stdin)?;
+    if o.code != Some(0) {
+        let msg = parse::write_error(
+            &String::from_utf8_lossy(&o.stdout),
+            &String::from_utf8_lossy(&o.stderr),
+        );
+        let fallback = format!("git exited with status {:?}", o.code);
+        return Err(err(
+            ErrorCode::Io,
+            if msg.is_empty() { fallback } else { msg },
+        ));
+    }
+    Ok(o)
+}
+
+/// Tells open panels that the checkout changed (`plugin:kumikit.git/changed/<workspace>`).
+fn publish_changed(action: &str) {
+    let data = json!({ "action": action }).to_string();
+    if let Err(e) = topics::publish("changed", None, "changed", &data) {
+        log::log(
+            log::Level::Warn,
+            &format!("publishing kumikit.git/changed failed: {}", e.message),
+        );
+    }
+}
+
+/// The `runHooks` setting (default on).
+fn run_hooks() -> bool {
+    settings::get()
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("runHooks").and_then(Value::as_bool))
+        .unwrap_or(true)
+}
+
+fn paths_param(input: &Value) -> Result<Vec<String>, Error> {
+    let Some(list) = input.get("paths").and_then(Value::as_array) else {
+        return Err(invalid("paths must be a list of repository-relative paths"));
+    };
+    list.iter()
+        .map(|p| {
+            p.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("paths must be strings"))
+        })
+        .collect()
 }
 
 fn do_status() -> Result<parse::GitStatus, Error> {
@@ -93,6 +183,139 @@ fn do_branches() -> Result<Vec<parse::Branch>, Error> {
     Ok(parse::parse_branches(&text))
 }
 
+fn do_stage(paths: &[String]) -> Result<Value, Error> {
+    run_write(parse::stage_args(paths).map_err(invalid)?, None)?;
+    publish_changed("stage");
+    Ok(json!({ "paths": paths }))
+}
+
+fn do_unstage(paths: &[String]) -> Result<Value, Error> {
+    let unborn = run_git(parse::head_args()).is_err();
+    run_write(parse::unstage_args(paths, unborn).map_err(invalid)?, None)?;
+    publish_changed("unstage");
+    Ok(json!({ "paths": paths }))
+}
+
+/// The confirmation text: what happens, then the files (the first ones by name).
+fn discard_detail(tracked: &[String], untracked: &[String]) -> String {
+    let mut lines = Vec::new();
+    if !tracked.is_empty() {
+        lines.push("Unstaged changes to these files are lost:".to_owned());
+        lines.extend(
+            tracked
+                .iter()
+                .take(MAX_LISTED_FILES)
+                .map(|p| format!("  {p}")),
+        );
+        if tracked.len() > MAX_LISTED_FILES {
+            lines.push(format!("  … and {} more", tracked.len() - MAX_LISTED_FILES));
+        }
+    }
+    if !untracked.is_empty() {
+        lines.push("These untracked files are deleted:".to_owned());
+        lines.extend(
+            untracked
+                .iter()
+                .take(MAX_LISTED_FILES)
+                .map(|p| format!("  {p}")),
+        );
+        if untracked.len() > MAX_LISTED_FILES {
+            lines.push(format!(
+                "  … and {} more",
+                untracked.len() - MAX_LISTED_FILES
+            ));
+        }
+    }
+    lines.push("This cannot be undone.".to_owned());
+    lines.join("\n")
+}
+
+fn do_discard(paths: &[String]) -> Result<Value, Error> {
+    let status = do_status()?;
+    let (tracked, untracked) = parse::split_discard(paths, &status).map_err(invalid)?;
+    let n = tracked.len() + untracked.len();
+    let summary = if n == 1 {
+        format!("Discard changes in {}?", paths[0])
+    } else {
+        format!("Discard changes in {n} files?")
+    };
+    // Always ask (ADR 0040): discarding cannot be undone.
+    if !confirm::ask(&summary, Some(&discard_detail(&tracked, &untracked)))? {
+        return Ok(json!({ "confirmed": false, "discarded": [] }));
+    }
+    if !tracked.is_empty() {
+        run_write(
+            parse::restore_worktree_args(&tracked).map_err(invalid)?,
+            None,
+        )?;
+    }
+    if !untracked.is_empty() {
+        run_write(parse::clean_args(&untracked).map_err(invalid)?, None)?;
+    }
+    publish_changed("discard");
+    let discarded: Vec<&String> = tracked.iter().chain(&untracked).collect();
+    Ok(json!({ "confirmed": true, "discarded": discarded }))
+}
+
+fn do_commit(message: &str, amend: bool) -> Result<Value, Error> {
+    parse::validate_commit_message(message).map_err(invalid)?;
+    let out = run_write(
+        parse::commit_args(amend, run_hooks()),
+        Some(message.as_bytes()),
+    )?;
+    publish_changed("commit");
+    let head = run_git(parse::head_args())?;
+    let summary = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    Ok(json!({
+        "commit": String::from_utf8_lossy(&head).trim(),
+        "summary": summary,
+    }))
+}
+
+fn upstream() -> Option<String> {
+    let out = run_git(parse::upstream_args()).ok()?;
+    let name = String::from_utf8_lossy(&out).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+fn do_remote() -> Result<Value, Error> {
+    let Some(upstream) = upstream() else {
+        return Ok(json!({ "upstream": null, "ahead": 0, "behind": 0 }));
+    };
+    let out = run_git(parse::ahead_behind_args())?;
+    let text = String::from_utf8_lossy(&out);
+    let (ahead, behind) = parse::parse_ahead_behind(&text).ok_or_else(|| {
+        err(
+            ErrorCode::Internal,
+            format!("unexpected rev-list output: {text}"),
+        )
+    })?;
+    Ok(json!({ "upstream": upstream, "ahead": ahead, "behind": behind }))
+}
+
+fn do_push() -> Result<Value, Error> {
+    let status = do_status()?;
+    let has_upstream = upstream().is_some();
+    let args = parse::push_args(has_upstream, status.branch.as_deref()).map_err(invalid)?;
+    let out = run_write(args, None)?;
+    publish_changed("push");
+    // Git reports a push on stderr.
+    let output = parse::combine_output(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    Ok(json!({ "pushed": true, "upstream": upstream(), "output": output }))
+}
+
+fn to_json(v: Value) -> Result<String, Error> {
+    Ok(v.to_string())
+}
+
 impl Plugin for Git {
     fn activate() -> Result<(), Error> {
         Ok(())
@@ -126,6 +349,18 @@ impl Plugin for Git {
                 let commits = do_log(count, path)?;
                 Ok(json!({ "commits": commits }).to_string())
             }
+            "remote" => to_json(do_remote()?),
+            "stage" => to_json(do_stage(&paths_param(&input)?)?),
+            "unstage" => to_json(do_unstage(&paths_param(&input)?)?),
+            "discard" => to_json(do_discard(&paths_param(&input)?)?),
+            "commit" => {
+                let Some(message) = input.get("message").and_then(Value::as_str) else {
+                    return Err(invalid("message is required"));
+                };
+                let amend = input.get("amend").and_then(Value::as_bool).unwrap_or(false);
+                to_json(do_commit(message, amend)?)
+            }
+            "push" => to_json(do_push()?),
             other => Err(err(ErrorCode::NotFound, format!("unknown method: {other}"))),
         }
     }

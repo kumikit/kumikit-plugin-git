@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Git settings",
+  "type": "object",
+  "properties": {
+    "runHooks": {
+      "type": "boolean",
+      "title": "Run commit hooks",
+      "description": "Run the repository's Git hooks (pre-commit, commit-msg, …) when committing from the Changes panel, as git commit does in a terminal. Other Git actions never run hooks.",
+      "default": true
+    }
+  }
+}
