@@ -294,7 +294,7 @@ fn install_agent(core: &mut Core, bins: &Bins, transcript_path: &Path) {
     std::fs::write(
         agent_stage.join("plugin.toml"),
         format!(
-            "id = \"test.git-agent\"\nname = \"Git agent\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.2\"\n\
+            "id = \"test.git-agent\"\nname = \"Git agent\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.6\"\n\
              [permissions]\nspawn = [\"fake-acp-agent\"]\ntools = true\n\
              [contributes]\nproviders = [{{ id = \"agent\", name = \"Agent\", acp = {{ command = \"fake-acp-agent\", args = [\"replay\", \"{tpath}\"] }} }}]\n"
         ),

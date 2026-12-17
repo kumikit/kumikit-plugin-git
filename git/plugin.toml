@@ -7,11 +7,10 @@ description = "Read-only Git status, diff, log, show and branches tools for agen
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-git"
 kind = ["tool", "integration"]
-api = "^0.2"
+api = "^0.6"
 
 [runtime]
 wasm = "plugin.wasm"
-worlds = ["kumikit:tool/plugin@0.1.0"]
 
 [permissions]
 spawn = ["git"]
