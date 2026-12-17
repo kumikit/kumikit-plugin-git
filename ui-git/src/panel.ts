@@ -2,8 +2,9 @@
 // adds the tab's `thread` to every `kumikit.git/*` call, so a worktree thread shows and
 // changes its worktree), with Staged and Changes groups, per-file Stage / Unstage /
 // Discard, a commit box and Push. Text is rendered with textContent only. It refreshes on
-// mount, on Refresh, on `plugin:kumikit.git/changed/<workspace>`, when the tab thread's
-// turn ends and when the panel gets focus (never on a timer).
+// mount, on Refresh, on a `bus.message` of `plugin:kumikit.git/changed/<workspace>` (not
+// retained, so subscribing alone never refreshes), when the tab thread's turn ends and when
+// the panel gets focus (never on a timer).
 import { connectPanel, PanelError } from '@kumikit/ui-sdk/panel';
 
 import { formatBranch, parseUnifiedDiff, statusBadge, type Commit, type FileChange, type GitStatus } from './diff';

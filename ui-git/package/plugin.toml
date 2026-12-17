@@ -6,9 +6,9 @@ description = "Inspector panel to review, stage, commit and push changes with ku
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-git"
 kind = ["ui"]
-# The tab's thread reaches plugin calls from the v0.2.0-nightly.20261213 bridge on (UI SDK
-# 0.1.14, which that core still reports as 0.1.12); older apps show the main checkout.
-api = "^0.1.12"
+# 0.1.16 delivers plugin topics as `bus.message`. No `[requires] uses`: the panel reads only
+# the topic of kumikit.git, which `core` covers, and no contract.
+api = "^0.1.16"
 
 [requires]
 core = ["kumikit.git@^0.2"]
