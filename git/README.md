@@ -21,11 +21,12 @@ linked worktree, the kernel runs the method in that worktree (checkout context).
 | `commit` | `message`, `amend?` | `git commit -F -` with the message on stdin | `{ commit, summary }`; a failing hook's output is the error |
 | `push` | | `git push`, or `git push --set-upstream origin HEAD:refs/heads/<branch>` without an upstream; never `--force` | `{ pushed, upstream, output }` |
 
-- `discard` always asks with `confirm.ask`, listing the files; declining returns
+- `discard` always asks with `events.ask` (a plain confirmation, no form), listing the files; declining returns
   `confirmed: false` and changes nothing. A path without unstaged changes is refused.
 - `commit` refuses a message whose first line (the subject) is blank.
-- After each write the plugin publishes `plugin:kumikit.git/changed/<workspace>` (kind
-  `changed`, data `{ action }`), so open panels refresh.
+- After each write the plugin publishes on `plugin:kumikit.git/changed` for the workspace
+  (a `bus.message` of kind `changed`, data `{ action }`, not retained), so open panels
+  refresh.
 
 ## Settings
 

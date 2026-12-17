@@ -2,19 +2,20 @@
 //! RPC methods for the `kumikit.ui-git` Changes panel: reads (`status`, `diff`, `log`,
 //! `remote`) and writes (`stage`, `unstage`, `discard`, `commit`, `push`).
 //!
-//! Built solely with the public `kumikit-tool` SDK (`kumikit:tool/plugin@0.1.0`). Every
-//! `git` invocation disables `core.fsmonitor`, interactive prompts and optional locks;
-//! reads also disable hooks, external diff drivers and textconv filters. Of the writes,
-//! only `commit` runs hooks (unless the `runHooks` setting is off).
+//! Built solely with the public `kumikit-plugin` SDK (plugin API 0.6): tool calls arrive at
+//! `Plugin::handle` as `tool/<name>`, next to the RPC methods. Every `git` invocation
+//! disables `core.fsmonitor`, interactive prompts and optional locks; reads also disable
+//! hooks, external diff drivers and textconv filters. Of the writes, only `commit` runs
+//! hooks (unless the `runHooks` setting is off).
 //!
 //! Methods act for the caller's checkout: the kernel resolves the optional `thread`
 //! param to the thread's worktree (checkout context), so the plugin needs no code for it.
 
 pub mod parse;
 
-use kumikit_tool::{
-    CallContext, Error, ErrorCode, Plugin, SpawnRequest, Tool, ToolCall, ToolResult, confirm, log,
-    process, settings, topics,
+use kumikit_plugin::events::{self, Answer, AskRequest};
+use kumikit_plugin::{
+    CallContext, Error, ErrorCode, Plugin, SpawnRequest, ToolResult, bus, log, process, settings,
 };
 use serde_json::{Value, json};
 
@@ -22,6 +23,8 @@ const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Files listed by name in the discard confirmation; the rest are counted.
 const MAX_LISTED_FILES: usize = 40;
+/// The topic every write publishes on (clients add the workspace).
+const CHANGED_TOPIC: &str = "plugin:kumikit.git/changed";
 
 struct Git;
 
@@ -117,10 +120,17 @@ fn run_write(args: Vec<String>, stdin: Option<&[u8]>) -> Result<Output, Error> {
     Ok(o)
 }
 
-/// Tells open panels that the checkout changed (`plugin:kumikit.git/changed/<workspace>`).
+/// Tells open panels that the checkout changed, in the acting workspace. Not retained: a
+/// panel reads the status when it opens.
 fn publish_changed(action: &str) {
-    let data = json!({ "action": action }).to_string();
-    if let Err(e) = topics::publish("changed", None, "changed", &data) {
+    let message = bus::Message {
+        topic: CHANGED_TOPIC.into(),
+        scope: None,
+        kind: "changed".into(),
+        key: None,
+        data: json!({ "action": action }).to_string(),
+    };
+    if let Err(e) = bus::publish(&message) {
         log::log(
             log::Level::Warn,
             &format!("publishing kumikit.git/changed failed: {}", e.message),
@@ -230,6 +240,17 @@ fn discard_detail(tracked: &[String], untracked: &[String]) -> String {
     lines.join("\n")
 }
 
+/// Asks the user a plain yes/no question in a dialog on the calling connection.
+fn confirm(summary: String, detail: String) -> Result<bool, Error> {
+    let answer = events::ask(&AskRequest {
+        kind: "confirm".into(),
+        summary,
+        detail: Some(detail),
+        form: None,
+    })?;
+    Ok(matches!(answer, Answer::Allow(_)))
+}
+
 fn do_discard(paths: &[String]) -> Result<Value, Error> {
     let status = do_status()?;
     let (tracked, untracked) = parse::split_discard(paths, &status).map_err(invalid)?;
@@ -240,7 +261,7 @@ fn do_discard(paths: &[String]) -> Result<Value, Error> {
         format!("Discard changes in {n} files?")
     };
     // Always ask (ADR 0040): discarding cannot be undone.
-    if !confirm::ask(&summary, Some(&discard_detail(&tracked, &untracked)))? {
+    if !confirm(summary, discard_detail(&tracked, &untracked))? {
         return Ok(json!({ "confirmed": false, "discarded": [] }));
     }
     if !tracked.is_empty() {
@@ -316,6 +337,68 @@ fn to_json(v: Value) -> Result<String, Error> {
     Ok(v.to_string())
 }
 
+/// A tool gateway call (`tool/<name>`). A failing `git` is a tool result the agent reads,
+/// not an error of the call.
+fn call_tool(name: &str, input: &Value) -> Result<ToolResult, Error> {
+    match name {
+        "status" => match do_status() {
+            Ok(st) => Ok(ToolResult {
+                text: parse::format_status_text(&st),
+                structured: serde_json::to_string(&st).ok(),
+                is_error: false,
+            }),
+            Err(e) => Ok(ToolResult::failed(e.message)),
+        },
+        "diff" => {
+            let path = input.get("path").and_then(Value::as_str);
+            let staged = input
+                .get("staged")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match do_diff(path, staged) {
+                Ok(diff) if diff.is_empty() => Ok(ToolResult::text("No differences.")),
+                Ok(diff) => Ok(ToolResult::text(diff)),
+                Err(e) => Ok(ToolResult::failed(e.message)),
+            }
+        }
+        "log" => {
+            let count = input
+                .get("count")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(20);
+            let path = input.get("path").and_then(Value::as_str);
+            match do_log(count, path) {
+                Ok(commits) => Ok(ToolResult {
+                    text: parse::format_log_text(&commits),
+                    structured: Some(json!({ "commits": commits }).to_string()),
+                    is_error: false,
+                }),
+                Err(e) => Ok(ToolResult::failed(e.message)),
+            }
+        }
+        "show" => {
+            let Some(rev) = input.get("rev").and_then(Value::as_str) else {
+                return Ok(ToolResult::failed("rev is required"));
+            };
+            let path = input.get("path").and_then(Value::as_str);
+            match do_show(rev, path) {
+                Ok(text) => Ok(ToolResult::text(text)),
+                Err(e) => Ok(ToolResult::failed(e.message)),
+            }
+        }
+        "branches" => match do_branches() {
+            Ok(branches) => Ok(ToolResult {
+                text: parse::format_branches_text(&branches),
+                structured: Some(json!({ "branches": branches }).to_string()),
+                is_error: false,
+            }),
+            Err(e) => Ok(ToolResult::failed(e.message)),
+        },
+        other => Err(err(ErrorCode::NotFound, format!("unknown tool: {other}"))),
+    }
+}
+
 impl Plugin for Git {
     fn activate() -> Result<(), Error> {
         Ok(())
@@ -325,6 +408,9 @@ impl Plugin for Git {
 
     fn handle(method: String, params: String, _ctx: CallContext) -> Result<String, Error> {
         let input: Value = serde_json::from_str(&params).unwrap_or_else(|_| json!({}));
+        if let Some(tool) = method.strip_prefix("tool/") {
+            return call_tool(tool, &input)?.to_json();
+        }
         match method.as_str() {
             "status" => {
                 let st = do_status()?;
@@ -366,67 +452,4 @@ impl Plugin for Git {
     }
 }
 
-impl Tool for Git {
-    fn call(call: ToolCall) -> Result<ToolResult, Error> {
-        let input: Value = serde_json::from_str(&call.input).unwrap_or_else(|_| json!({}));
-        match call.name.as_str() {
-            "status" => match do_status() {
-                Ok(st) => Ok(ToolResult {
-                    text: parse::format_status_text(&st),
-                    structured: serde_json::to_string(&st).ok(),
-                    is_error: false,
-                }),
-                Err(e) => Ok(ToolResult::failed(e.message)),
-            },
-            "diff" => {
-                let path = input.get("path").and_then(Value::as_str);
-                let staged = input
-                    .get("staged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                match do_diff(path, staged) {
-                    Ok(diff) if diff.is_empty() => Ok(ToolResult::text("No differences.")),
-                    Ok(diff) => Ok(ToolResult::text(diff)),
-                    Err(e) => Ok(ToolResult::failed(e.message)),
-                }
-            }
-            "log" => {
-                let count = input
-                    .get("count")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .unwrap_or(20);
-                let path = input.get("path").and_then(Value::as_str);
-                match do_log(count, path) {
-                    Ok(commits) => Ok(ToolResult {
-                        text: parse::format_log_text(&commits),
-                        structured: Some(json!({ "commits": commits }).to_string()),
-                        is_error: false,
-                    }),
-                    Err(e) => Ok(ToolResult::failed(e.message)),
-                }
-            }
-            "show" => {
-                let Some(rev) = input.get("rev").and_then(Value::as_str) else {
-                    return Ok(ToolResult::failed("rev is required"));
-                };
-                let path = input.get("path").and_then(Value::as_str);
-                match do_show(rev, path) {
-                    Ok(text) => Ok(ToolResult::text(text)),
-                    Err(e) => Ok(ToolResult::failed(e.message)),
-                }
-            }
-            "branches" => match do_branches() {
-                Ok(branches) => Ok(ToolResult {
-                    text: parse::format_branches_text(&branches),
-                    structured: Some(json!({ "branches": branches }).to_string()),
-                    is_error: false,
-                }),
-                Err(e) => Ok(ToolResult::failed(e.message)),
-            },
-            other => Err(err(ErrorCode::NotFound, format!("unknown tool: {other}"))),
-        }
-    }
-}
-
-kumikit_tool::export_tool!(Git);
+kumikit_plugin::export_plugin!(Git);

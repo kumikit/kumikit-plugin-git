@@ -13,7 +13,7 @@ publish = false
 
 [workspace.dependencies]
 # Pinned to a commit of kumikit/kumikit; scripts/pin.sh moves every pin together.
-kumikit-tool = { git = "https://github.com/kumikit/kumikit", rev = "d336357c48570c564912a41ab55896ad97490eef" }
+kumikit-plugin = { git = "https://github.com/kumikit/kumikit", rev = "25b2ceee9967fec1e204fde21ba4c4a506380553" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 

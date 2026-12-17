@@ -166,7 +166,7 @@ impl Core {
         };
         c.call(
             "core.hello",
-            json!({ "protocol": "0.23", "client": { "name": "kumikit-git-e2e", "version": "0" } }),
+            json!({ "protocol": "0.25", "client": { "name": "kumikit-git-e2e", "version": "0" } }),
         );
         c
     }
@@ -294,7 +294,7 @@ fn install_agent(core: &mut Core, bins: &Bins, transcript_path: &Path) {
     std::fs::write(
         agent_stage.join("plugin.toml"),
         format!(
-            "id = \"test.git-agent\"\nname = \"Git agent\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.2\"\n\
+            "id = \"test.git-agent\"\nname = \"Git agent\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.6\"\n\
              [permissions]\nspawn = [\"fake-acp-agent\"]\ntools = true\n\
              [contributes]\nproviders = [{{ id = \"agent\", name = \"Agent\", acp = {{ command = \"fake-acp-agent\", args = [\"replay\", \"{tpath}\"] }} }}]\n"
         ),
@@ -438,6 +438,8 @@ fn git_methods_and_mcp_tools_run_against_a_real_repo() {
         json!({"from":"mcp","session":"s1","call":{"name":"kumikit_git__log","arguments":{"count":5}}}),
         json!({"from":"mcp","session":"s1","call":{"name":"kumikit_git__show","arguments":{"rev":"HEAD","path":"README.md"}}}),
         json!({"from":"mcp","session":"s1","call":{"name":"kumikit_git__branches","arguments":{}}}),
+        json!({"from":"mcp","session":"s1","call":{"name":"kumikit_git__diff","arguments":{"path":"staged.txt"}}}),
+        json!({"from":"mcp","session":"s1","call":{"name":"kumikit_git__show","arguments":{"rev":"no-such-rev"}}}),
         json!({"from":"agent","message":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}),
     ]
     .iter()
@@ -464,6 +466,7 @@ fn git_methods_and_mcp_tools_run_against_a_real_repo() {
 
     let deadline = Instant::now() + DEADLINE;
     let mut gateway_tools = Vec::new();
+    let mut results = Vec::new();
     let mut final_text = String::new();
     loop {
         let e = core.event(&topic, deadline);
@@ -473,6 +476,7 @@ fn git_methods_and_mcp_tools_run_against_a_real_repo() {
                     gateway_tools.push(e["data"]["source"]["tool"].as_str().unwrap().to_owned());
                 }
             }
+            Some("tool.finished") => results.push(e["data"].clone()),
             Some("text.done") => {
                 final_text = e["data"]["text"].as_str().unwrap_or_default().to_owned();
             }
@@ -485,13 +489,33 @@ fn git_methods_and_mcp_tools_run_against_a_real_repo() {
     }
     assert_eq!(
         gateway_tools,
-        vec!["status", "diff", "log", "show", "branches"]
+        vec!["status", "diff", "log", "show", "branches", "diff", "show"]
     );
     assert!(final_text.contains("README.md"), "{final_text}");
     assert!(final_text.contains("+line2 modified"), "{final_text}");
     assert!(final_text.contains("Initial commit"), "{final_text}");
     assert!(final_text.contains("line1\nline2"), "{final_text}");
     assert!(final_text.contains("* main"), "{final_text}");
+
+    // Results without a diff and failed tools reach the agent as text; only the failed one
+    // is an error.
+    assert!(final_text.contains("No differences."), "{final_text}");
+    assert!(final_text.contains("no-such-rev"), "{final_text}");
+    let ok: Vec<bool> = results.iter().map(|r| r["ok"] == true).collect();
+    assert_eq!(
+        ok,
+        [true, true, true, true, true, true, false],
+        "{results:?}"
+    );
+    // status, log and branches also return structured results; the text tools do not.
+    assert_eq!(results[0]["result"], st);
+    assert_eq!(results[2]["result"], log);
+    let branch = &results[4]["result"]["branches"][0];
+    assert_eq!(branch["name"], "main", "{branch}");
+    assert_eq!(branch["current"], true, "{branch}");
+    for i in [1, 3, 5, 6] {
+        assert!(results[i].get("result").is_none(), "{}", results[i]);
+    }
 
     // 3. The planted fsmonitor command must never have run.
     assert!(!sentinel.exists(), "core.fsmonitor ran despite -c override");
@@ -579,7 +603,7 @@ fn write_methods_stage_commit_discard_and_push() {
     std::fs::write(repo.join("a.txt"), "one\n").unwrap();
     core.call("kumikit.git/stage", w(json!({ "paths": ["a.txt"] })));
     let ev = core.event(&changed, Instant::now() + DEADLINE);
-    assert_eq!(ev["kind"], "plugin.topic", "{ev}");
+    assert_eq!(ev["kind"], "bus.message", "{ev}");
     assert_eq!(ev["data"]["kind"], "changed", "{ev}");
     assert_eq!(ev["data"]["data"]["action"], "stage", "{ev}");
     let st = core.call("kumikit.git/status", w(json!({})));
@@ -675,12 +699,18 @@ fn write_methods_stage_commit_discard_and_push() {
     let r = r.unwrap();
     assert_eq!(r["confirmed"], false, "{r}");
     assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0]["plugin"], "kumikit.git");
-    assert_eq!(prompts[0]["summary"], "Discard changes in 2 files?");
-    let detail = prompts[0]["detail"].as_str().unwrap();
-    assert!(
-        detail.contains("a.txt") && detail.contains("b.txt"),
-        "{detail}"
+    // The whole prompt, as the confirmation dialog shows it: a plain confirm, so no form.
+    let mut prompt = prompts[0].clone();
+    prompt.as_object_mut().unwrap().remove("id");
+    assert_eq!(
+        prompt,
+        json!({
+            "plugin": "kumikit.git",
+            "summary": "Discard changes in 2 files?",
+            "detail": "Unstaged changes to these files are lost:\n  a.txt\n\
+                       These untracked files are deleted:\n  b.txt\n\
+                       This cannot be undone.",
+        })
     );
     assert_eq!(
         std::fs::read_to_string(repo.join("a.txt")).unwrap(),
@@ -701,6 +731,18 @@ fn write_methods_stage_commit_discard_and_push() {
         "one\ntwo\n"
     );
     assert!(!repo.join("b.txt").exists());
+    // One file is named in the summary.
+    std::fs::write(repo.join("a.txt"), "changed again\n").unwrap();
+    let (r, prompts) = core.call_answering(
+        "kumikit.git/discard",
+        w(json!({ "paths": ["a.txt"] })),
+        Some(true),
+    );
+    assert_eq!(
+        r.unwrap(),
+        json!({ "confirmed": true, "discarded": ["a.txt"] })
+    );
+    assert_eq!(prompts[0]["summary"], "Discard changes in a.txt?");
     // Refused before asking: a path outside the checkout, and one with no changes.
     for bad in ["../outside.txt", "a.txt"] {
         let (r, prompts) =
