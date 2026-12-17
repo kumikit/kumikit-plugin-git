@@ -2,7 +2,7 @@
 # stage, unstage, discard, commit, push) for `kumikit.ui-git`.
 id = "kumikit.git"
 name = "Git"
-version = "0.2.0"
+version = "0.2.1"
 description = "Read-only Git status, diff, log, show and branches tools for agents; stage, commit and push for the Changes panel."
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-git"
