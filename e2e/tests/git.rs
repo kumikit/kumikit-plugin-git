@@ -166,7 +166,7 @@ impl Core {
         };
         c.call(
             "core.hello",
-            json!({ "protocol": "0.23", "client": { "name": "kumikit-git-e2e", "version": "0" } }),
+            json!({ "protocol": "0.25", "client": { "name": "kumikit-git-e2e", "version": "0" } }),
         );
         c
     }
@@ -579,7 +579,7 @@ fn write_methods_stage_commit_discard_and_push() {
     std::fs::write(repo.join("a.txt"), "one\n").unwrap();
     core.call("kumikit.git/stage", w(json!({ "paths": ["a.txt"] })));
     let ev = core.event(&changed, Instant::now() + DEADLINE);
-    assert_eq!(ev["kind"], "plugin.topic", "{ev}");
+    assert_eq!(ev["kind"], "bus.message", "{ev}");
     assert_eq!(ev["data"]["kind"], "changed", "{ev}");
     assert_eq!(ev["data"]["data"]["action"], "stage", "{ev}");
     let st = core.call("kumikit.git/status", w(json!({})));
